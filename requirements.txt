@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+joblib
+numpy
+scikit-learn
+supabase
+google-genai
+pydantic

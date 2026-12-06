@@ -1,0 +1,57 @@
+{
+  "selected_best_model": "Logistic Regression",
+  "classes": [
+    "General Support",
+    "Order Cancellation",
+    "Order Tracking",
+    "Payment Inquiry",
+    "Price Inquiry",
+    "Product Inquiry",
+    "Refund Inquiry",
+    "Return Request",
+    "Shipping Information",
+    "Stock Availability"
+  ],
+  "num_classes": 10,
+  "train_samples": 6400,
+  "test_samples": 1600,
+  "best_hyperparameters": {
+    "Logistic Regression": {
+      "C": 5.0
+    },
+    "Multinomial Naive Bayes": {
+      "alpha": 0.1
+    },
+    "Random Forest": {
+      "max_depth": null,
+      "min_samples_split": 2,
+      "n_estimators": 300
+    }
+  },
+  "metrics_comparison": [
+    {
+      "Model": "Logistic Regression",
+      "Accuracy": 0.9925,
+      "Precision (Macro)": 0.9927,
+      "Recall (Macro)": 0.9925,
+      "F1-Score (Macro)": 0.9925,
+      "F1-Score (Weighted)": 0.9925
+    },
+    {
+      "Model": "Multinomial Naive Bayes",
+      "Accuracy": 0.99,
+      "Precision (Macro)": 0.9903,
+      "Recall (Macro)": 0.99,
+      "F1-Score (Macro)": 0.99,
+      "F1-Score (Weighted)": 0.99
+    },
+    {
+      "Model": "Random Forest",
+      "Accuracy": 0.9869,
+      "Precision (Macro)": 0.988,
+      "Recall (Macro)": 0.9869,
+      "F1-Score (Macro)": 0.9871,
+      "F1-Score (Weighted)": 0.9871
+    }
+  ]
+}
