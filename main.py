@@ -1,551 +1,351 @@
-import json
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Optional
 
 import joblib
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-try:
-    from google import genai
-except Exception:
-    genai = None
+from seed_data import (
+    KNOWLEDGE_DOCS,
+    PRODUCTS,
+    SAMPLE_ORDERS,
+    load_local_store,
+    save_local_store,
+    supabase,
+)
 
-try:
-    import seed_data as user_seed_data
-except Exception:
-    user_seed_data = None
-
+load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
 ARTIFACTS_DIR = BASE_DIR / "artifacts"
+# Below this confidence the bot asks a clarifying question instead of guessing
+CONFIDENCE_THRESHOLD = float(os.environ.get("CONFIDENCE_THRESHOLD", "0.75"))
+CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "gemini-2.5-flash")
 
-CONFIDENCE_THRESHOLD = float(os.getenv("CONFIDENCE_THRESHOLD", "0.50"))
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite").strip()
+app = FastAPI(title="Ecommerce AI Support API", version="2.0.0")
 
+best_model = joblib.load(ARTIFACTS_DIR / "best_intent_model.joblib")
+vectorizer = joblib.load(ARTIFACTS_DIR / "tfidf_vectorizer.joblib")
+label_encoder = joblib.load(ARTIFACTS_DIR / "label_encoder.joblib")
 
-DEFAULT_ORDERS: Dict[str, Dict[str, Any]] = {
-    "ORD-1001": {
-        "order_id": "ORD-1001",
-        "customer_name": "Ayesha Tariq",
-        "email": "ayesha.tariq@example.com",
-        "items": ["2-in-1 Matte Lip & Liner Set (Velvet Rose)", "Hydrating Lip Gloss"],
-        "total_amount": "PKR 2,450",
-        "payment_method": "Cash on Delivery",
-        "status": "In Transit",
-        "courier": "Leopards Courier",
-        "tracking_number": "LP-88492014",
-        "estimated_delivery": "Within 2 business days",
-        "shipping_city": "Lahore",
-    },
-    "ORD-1002": {
-        "order_id": "ORD-1002",
-        "customer_name": "Bilal Ahmed",
-        "email": "bilal.ahmed@example.com",
-        "items": ["Smart Line-Following Robot Car Kit", "L298N Motor Driver Module"],
-        "total_amount": "PKR 6,800",
-        "payment_method": "Bank Transfer",
-        "status": "Delivered",
-        "courier": "TCS Express",
-        "tracking_number": "TCS-55109283",
-        "estimated_delivery": "Delivered yesterday",
-        "shipping_city": "Islamabad",
-    },
-    "ORD-1003": {
-        "order_id": "ORD-1003",
-        "customer_name": "Zainab Mahmood",
-        "email": "zainab.m@example.com",
-        "items": ["Productivity Notion OS Bundle", "Creator Content Planner"],
-        "total_amount": "PKR 1,990",
-        "payment_method": "Online Paid",
-        "status": "Processing",
-        "courier": "Instant Digital + Email Dispatch",
-        "tracking_number": "DIG-302918",
-        "estimated_delivery": "Within 24 hours",
-        "shipping_city": "Karachi",
-    },
-    "ORD-1004": {
-        "order_id": "ORD-1004",
-        "customer_name": "Hamza Raza",
-        "email": "hamza.raza@example.com",
-        "items": ["Arduino Uno R3 Sensor Starter Pack"],
-        "total_amount": "PKR 4,350",
-        "payment_method": "Cash on Delivery",
-        "status": "Packed & Ready for Dispatch",
-        "courier": "Leopards Courier",
-        "tracking_number": "LP-99201455",
-        "estimated_delivery": "2 to 4 business days",
-        "shipping_city": "Faisalabad",
-    },
-}
+gemini_client = None
+if os.environ.get("GEMINI_API_KEY"):
+    from google import genai
+    gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-DEFAULT_POLICIES: List[Dict[str, str]] = [
-    {
-        "topic": "order_tracking",
-        "title": "Order Tracking & Delivery Timeline",
-        "content": (
-            "Standard orders are processed within 24 hours and delivered in 2 to 4 business days "
-            "across major cities (3 to 5 business days in remote areas). Once dispatched, a tracking "
-            "number is shared so customers can follow their parcel."
-        ),
-    },
-    {
-        "topic": "return_refund",
-        "title": "Return, Exchange & Refund Policy",
-        "content": (
-            "Customers can request an exchange or return within 7 days of delivery for damaged, "
-            "defective, or incorrect items. Physical items must be unused and in original packaging; "
-            "refunds or replacements are processed within 3 to 5 business days after inspection."
-        ),
-    },
-    {
-        "topic": "payment_shipping",
-        "title": "Payment Methods & Shipping Charges",
-        "content": (
-            "We support Cash on Delivery (COD), bank transfers, and online payments. Orders above "
-            "PKR 3,000 qualify for free standard shipping; orders below that carry a flat PKR 250 delivery fee."
-        ),
-    },
-    {
-        "topic": "cancellation",
-        "title": "Order Cancellation & Address Change",
-        "content": (
-            "Orders can be cancelled or have their delivery address updated free of charge before they "
-            "are handed over to the courier. Once shipped, our support team assists with re-routing or return."
-        ),
-    },
-]
+_LOCAL_CACHE: Optional[dict] = None
 
 
-def load_orders_store() -> Dict[str, Dict[str, Any]]:
-    orders = {k: dict(v) for k, v in DEFAULT_ORDERS.items()}
-    if user_seed_data is None:
-        return orders
-
-    for attr in ("ORDERS", "SAMPLE_ORDERS", "orders", "sample_orders"):
-        raw = getattr(user_seed_data, attr, None)
-        if isinstance(raw, dict):
-            for k, v in raw.items():
-                if isinstance(v, dict):
-                    oid = str(v.get("order_id") or v.get("id") or k).upper()
-                    orders[oid] = {"order_id": oid, **v}
-        elif isinstance(raw, list):
-            for item in raw:
-                if isinstance(item, dict):
-                    oid = str(item.get("order_id") or item.get("id") or "").upper()
-                    if oid:
-                        orders[oid] = {"order_id": oid, **item}
-    return orders
+# ---------------------------------------------------------------- storage
+def get_local_data() -> dict:
+    global _LOCAL_CACHE
+    if _LOCAL_CACHE is not None:
+        return _LOCAL_CACHE
+    store = load_local_store()
+    if not store.get("orders"):
+        store["orders"] = list(SAMPLE_ORDERS)
+    store["knowledge_base"] = list(KNOWLEDGE_DOCS)  # always fresh from code
+    store.setdefault("support_logs", [])
+    _LOCAL_CACHE = store
+    return _LOCAL_CACHE
 
 
-def load_policies_store() -> List[Dict[str, str]]:
-    policies = list(DEFAULT_POLICIES)
-    if user_seed_data is None:
-        return policies
-
-    for attr in ("POLICIES", "KB_DOCS", "FAQS", "KNOWLEDGE_BASE", "policies", "faqs"):
-        raw = getattr(user_seed_data, attr, None)
-        if isinstance(raw, list):
-            for entry in raw:
-                if isinstance(entry, dict):
-                    title = str(entry.get("title") or entry.get("question") or entry.get("topic") or "Store Policy")
-                    content = str(entry.get("content") or entry.get("answer") or entry.get("text") or "")
-                    if content:
-                        policies.append({
-                            "topic": str(entry.get("topic") or "policy"),
-                            "title": title,
-                            "content": content,
-                        })
-                elif isinstance(entry, str) and entry.strip():
-                    policies.append({"topic": "policy", "title": "Store Info", "content": entry.strip()})
-    return policies
+def _order_num(o: dict) -> int:
+    m = re.search(r"(\d+)", str(o.get("order_number", "")))
+    return int(m.group(1)) if m else 0
 
 
-class MLIntentEngine:
-    def __init__(self, artifacts_dir: Path) -> None:
-        self.model = None
-        self.vectorizer = None
-        self.label_encoder = None
-        self.metadata: Dict[str, Any] = {}
-        self.loaded = False
-        self._load_artifacts(artifacts_dir)
-
-    def _load_artifacts(self, directory: Path) -> None:
-        meta_path = directory / "model_metadata.json"
-        if meta_path.exists():
-            try:
-                self.metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception:
-                self.metadata = {}
-
-        model_candidates = [
-            directory / "best_intent_model.joblib",
-            directory / "intent_model.joblib",
-        ]
-        vec_candidates = [
-            directory / "tfidf_vectorizer.joblib",
-            directory / "vectorizer.joblib",
-        ]
-        enc_candidates = [
-            directory / "label_encoder.joblib",
-        ]
-
-        model_path = next((p for p in model_candidates if p.exists()), None)
-        vec_path = next((p for p in vec_candidates if p.exists()), None)
-        enc_path = next((p for p in enc_candidates if p.exists()), None)
-
+def list_orders() -> list[dict]:
+    orders = []
+    if supabase is not None:
         try:
-            if model_path:
-                self.model = joblib.load(model_path)
-            if vec_path:
-                self.vectorizer = joblib.load(vec_path)
-            if enc_path:
-                self.label_encoder = joblib.load(enc_path)
-            self.loaded = self.model is not None
+            res = supabase.table("orders").select("*").execute()
+            orders = res.data or []
         except Exception:
-            self.loaded = False
-
-    def predict(self, text: str, has_order: bool) -> Dict[str, Any]:
-        cleaned = (text or "").strip()
-        if self.loaded and self.model is not None and cleaned:
-            try:
-                features = self.vectorizer.transform([cleaned]) if self.vectorizer is not None else [cleaned]
-                proba = None
-                if hasattr(self.model, "predict_proba"):
-                    probs = self.model.predict_proba(features)[0]
-                    best_idx = int(probs.argmax())
-                    confidence = float(probs[best_idx])
-                    raw_label = self.model.classes_[best_idx]
-                else:
-                    raw_label = self.model.predict(features)[0]
-                    confidence = 0.82
-
-                if self.label_encoder is not None:
-                    try:
-                        intent_name = str(self.label_encoder.inverse_transform([raw_label])[0])
-                    except Exception:
-                        intent_name = str(raw_label)
-                else:
-                    intent_name = str(raw_label)
-
-                if has_order and any(w in cleaned.lower() for w in ["order", "status", "track", "where", "ship", "deliver"]):
-                    intent_name = "order_status"
-                    confidence = max(confidence, 0.91)
-
-                return {
-                    "intent": intent_name,
-                    "confidence": round(confidence, 3),
-                    "source": "trained_joblib_model",
-                }
-            except Exception:
-                pass
-
-        low = cleaned.lower()
-        if has_order or any(k in low for k in ["ord-", "order", "track", "where is my", "status", "deliver", "time"]):
-            return {"intent": "order_status", "confidence": 0.90, "source": "rule_fallback"}
-        if any(k in low for k in ["return", "refund", "exchange", "replace", "damaged"]):
-            return {"intent": "return_refund", "confidence": 0.88, "source": "rule_fallback"}
-        if any(k in low for k in ["payment", "cod", "cash on delivery", "shipping fee", "price", "cost"]):
-            return {"intent": "payment_shipping", "confidence": 0.85, "source": "rule_fallback"}
-        if any(k in low for k in ["cancel", "address", "change"]):
-            return {"intent": "order_cancellation", "confidence": 0.84, "source": "rule_fallback"}
-        return {"intent": "general_support", "confidence": 0.72, "source": "rule_fallback"}
+            orders = []
+    local = get_local_data().get("orders", [])
+    seen = {o["order_number"] for o in orders}
+    orders += [o for o in local if o.get("order_number") not in seen]
+    return sorted(orders, key=_order_num, reverse=True)
 
 
-ORDERS_DB = load_orders_store()
-POLICIES_DB = load_policies_store()
-INTENT_ENGINE = MLIntentEngine(ARTIFACTS_DIR)
-
-app = FastAPI(title="Ecommerce AI Support Assistant", version="2.0.0")
-
-
-class SupportQueryRequest(BaseModel):
-    query: str
-    order_id: Optional[str] = None
-
-
-def extract_order_id(query: str, explicit_order_id: Optional[str]) -> Optional[str]:
-    if explicit_order_id and explicit_order_id.strip():
-        candidate = explicit_order_id.strip().upper()
-        if candidate in ORDERS_DB:
-            return candidate
-        if candidate.isdigit() and f"ORD-{candidate}" in ORDERS_DB:
-            return f"ORD-{candidate}"
-        return candidate
-
-    match = re.search(r"\bORD-\d+\b", (query or "").upper())
-    if match:
-        return match.group(0)
+def lookup_order(order_number: Optional[str]) -> Optional[dict]:
+    if not order_number:
+        return None
+    if supabase is not None:
+        try:
+            res = supabase.table("orders").select("*").eq("order_number", order_number).limit(1).execute()
+            if res.data:
+                return res.data[0]
+        except Exception:
+            pass
+    for o in get_local_data().get("orders", []):
+        if str(o.get("order_number", "")).upper() == order_number.upper():
+            return o
     return None
 
 
-def retrieve_relevant_policies(query: str, intent: str) -> List[Dict[str, str]]:
-    low = (query or "").lower()
-    scored: List[tuple[int, Dict[str, str]]] = []
-    for pol in POLICIES_DB:
-        score = 0
-        topic = pol.get("topic", "").lower()
-        if intent and intent in topic:
-            score += 3
-        for word in re.findall(r"[a-z]{3,}", low):
-            if word in pol["title"].lower() or word in pol["content"].lower():
-                score += 1
-        scored.append((score, pol))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top = [p for s, p in scored if s > 0][:2]
-    return top if top else POLICIES_DB[:1]
-
-
-def build_grounded_fallback_answer(
-    query: str,
-    intent: str,
-    order: Optional[Dict[str, Any]],
-    policies: List[Dict[str, str]],
-) -> str:
-    parts: List[str] = []
-    if order:
-        items_str = ", ".join(order.get("items", [])) if isinstance(order.get("items"), list) else str(order.get("items", ""))
-        parts.append(
-            f"Order **{order['order_id']}** ({order.get('customer_name', 'Customer')}) is currently "
-            f"**{order.get('status', 'Active')}** via **{order.get('courier', 'Courier')}** "
-            f"(Tracking: `{order.get('tracking_number', 'N/A')}`). "
-            f"Items: {items_str} | Total: {order.get('total_amount', 'N/A')} | "
-            f"Estimated Delivery: {order.get('estimated_delivery', '2-4 business days')}."
-        )
-    elif any(tok in (query or "").upper() for tok in ["ORD-"]):
-        available = ", ".join(sorted(ORDERS_DB.keys()))
-        parts.append(
-            f"That specific order ID wasn't found in the demo store. Try one of the sample orders: {available}."
-        )
-
-    if policies and (not order or intent != "order_status"):
-        for p in policies[:1]:
-            parts.append(f"**{p['title']}:** {p['content']}")
-
-    if not parts:
-        sample_list = ", ".join(sorted(ORDERS_DB.keys()))
-        parts.append(
-            f"I can help check sample orders ({sample_list}) or answer questions about delivery times, "
-            f"returns, refunds, and payments."
-        )
-
-    return "\n\n".join(parts)
-
-
-def generate_support_reply(
-    query: str,
-    intent: str,
-    confidence: float,
-    order: Optional[Dict[str, Any]],
-    policies: List[Dict[str, str]],
-) -> tuple[str, str]:
-    fallback_text = build_grounded_fallback_answer(query, intent, order, policies)
-    if not GEMINI_API_KEY or genai is None:
-        return fallback_text, "local_knowledge_engine"
-
+def save_support_log(entry: dict) -> None:
+    if supabase is not None:
+        try:
+            supabase.table("support_logs").insert(entry).execute()
+            return
+        except Exception:
+            pass
+    store = get_local_data()
+    store.setdefault("support_logs", []).append(entry)
     try:
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        context_payload = {
-            "customer_query": query,
-            "detected_intent": intent,
-            "intent_confidence": confidence,
-            "order_record": order,
-            "relevant_policies": policies,
-            "available_demo_orders": list(ORDERS_DB.keys()),
-        }
-        prompt = (
-            "You are a helpful, concise ecommerce customer support assistant. "
-            "Answer using ONLY the provided order_record and relevant_policies. "
-            "If an order_record is present, clearly mention its status, tracking number, items, and delivery estimate. "
-            "Keep the response clear, polite, and well-structured.\n\n"
-            f"Context:\n{json.dumps(context_payload, indent=2)}"
-        )
-        response = client.models.generate_content(
-            model=GEMINI_CHAT_MODEL,
-            contents=prompt,
-        )
-        text = (getattr(response, "text", None) or "").strip()
-        if text:
-            return text, f"gemini:{GEMINI_CHAT_MODEL}"
+        save_local_store(store)
     except Exception:
         pass
 
-    return fallback_text, "local_knowledge_engine"
+
+# ---------------------------------------------------------------- intent
+def extract_order_number(text: str, explicit_order: Optional[str]) -> Optional[str]:
+    if explicit_order and explicit_order.strip():
+        return explicit_order.strip().upper()
+    m = re.search(r"\b(ORD-\d+)\b", text.upper())
+    return m.group(1) if m else None
 
 
-@app.get("/health")
-def health_check() -> Dict[str, Any]:
-    return {
-        "status": "ok",
-        "model_loaded": INTENT_ENGINE.loaded,
-        "model_source": "artifacts" if INTENT_ENGINE.loaded else "fallback",
-        "chat_model": GEMINI_CHAT_MODEL,
-        "sample_orders": sorted(ORDERS_DB.keys()),
-    }
+def classify_intent(query: str) -> tuple[str, float]:
+    X = vectorizer.transform([query])
+    probs = best_model.predict_proba(X)[0]
+    idx = int(probs.argmax())
+    intent = str(label_encoder.inverse_transform([idx])[0])
+    return intent, float(probs[idx])
+
+
+def retrieve_docs(query: str, intent: str) -> list[dict]:
+    """HARD filter by intent: only docs of the predicted intent (+ general docs)."""
+    kb = get_local_data().get("knowledge_base", [])
+    allowed = [d for d in kb if d.get("intent_category") in (intent, None)]
+    q_words = set(re.findall(r"\w+", query.lower()))
+    scored = []
+    for d in allowed:
+        words = set(re.findall(r"\w+", f"{d['title']} {d['content']}".lower()))
+        score = len(q_words & words) / max(1, len(q_words))
+        if d.get("intent_category") == intent:
+            score += 1.0
+        scored.append((score, d))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [{**d, "similarity": round(s, 3)} for s, d in scored[:2]]
+
+
+# ---------------------------------------------------------------- answers
+def format_order(o: dict) -> str:
+    items = ", ".join(f"{i.get('qty', 1)} x {i.get('name')}" for i in (o.get("items") or []))
+    lines = [f"Order {o['order_number']} is currently **{o.get('status', 'unknown')}**.",
+             f"Items: {items}", f"Total: PKR {o.get('total_amount')}"]
+    if o.get("tracking_number"):
+        lines.append(f"Courier: {o.get('courier_name')} | Tracking: {o['tracking_number']}")
+    return "\n".join(lines)
+
+
+def generate_answer(query, intent, confidence, order_data, docs) -> str:
+    kb_context = "\n\n".join(f"[{d['title']}]: {d['content']}" for d in docs) or "No policy matched."
+    if gemini_client is None:
+        return format_order(order_data) if order_data else docs[0]["content"] if docs else "Please contact support."
+    prompt = f"""
+You are a helpful ecommerce customer support assistant. Reply briefly in the customer's language.
+Use ONLY the order record and knowledge base below. If something is missing, say so and ask for it.
+Do not mention other policies that are not relevant to the question.
+
+Detected intent: {intent} ({confidence:.0%})
+Order record: {order_data if order_data else "none attached"}
+Knowledge base:
+{kb_context}
+
+Customer query: {query}
+""".strip()
+    try:
+        r = gemini_client.models.generate_content(model=CHAT_MODEL, contents=prompt)
+        if r.text:
+            return r.text
+    except Exception:
+        pass
+    return format_order(order_data) if order_data else (docs[0]["content"] if docs else "Please contact support.")
+
+
+CLARIFY_MSG = ("Sorry, I'm not sure I understood. Is your question about: "
+               "1) Order status, 2) Shipping/COD, 3) Return or refund, 4) Cancelling an order? "
+               "Please tell me a little more (and your order number, e.g. ORD-1001, if you have one).")
+
+
+# ---------------------------------------------------------------- models
+class SupportRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    order_number: Optional[str] = None
+
+
+class SupportResponse(BaseModel):
+    predicted_intent: str
+    confidence: float
+    routed_action: str
+    order_data: Optional[dict] = None
+    retrieved_docs: list[dict] = []
+    answer: str
+    storage_backend: str = "local"
+
+
+class OrderRequest(BaseModel):
+    customer_name: str = Field(..., min_length=1)
+    phone: str = Field(..., min_length=3)
+    address: str = Field(..., min_length=3)
+    product: str
+    quantity: int = Field(1, ge=1, le=50)
+
+
+# ---------------------------------------------------------------- routes
+@app.get("/products")
+def products():
+    return PRODUCTS
 
 
 @app.get("/orders")
-def list_demo_orders() -> Dict[str, Any]:
-    return {"orders": list(ORDERS_DB.values())}
+def orders():
+    return list_orders()[:10]
 
 
-@app.post("/support/query")
-def support_query(payload: SupportQueryRequest) -> Dict[str, Any]:
-    query = (payload.query or "").strip()
-    if not query:
-        raise HTTPException(status_code=400, detail="Customer query cannot be empty.")
+@app.get("/orders/{order_number}")
+def get_order(order_number: str):
+    o = lookup_order(order_number.upper())
+    if not o:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return o
 
-    order_id = extract_order_id(query, payload.order_id)
-    order = ORDERS_DB.get(order_id) if order_id else None
 
-    prediction = INTENT_ENGINE.predict(query, has_order=order is not None)
-    intent = prediction["intent"]
-    confidence = prediction["confidence"]
-    needs_human_review = confidence < CONFIDENCE_THRESHOLD
-
-    policies = retrieve_relevant_policies(query, intent)
-    answer, responder = generate_support_reply(query, intent, confidence, order, policies)
-
-    return {
-        "answer": answer,
-        "intent": intent,
-        "confidence": confidence,
-        "confidence_threshold": CONFIDENCE_THRESHOLD,
-        "needs_human_review": needs_human_review,
-        "intent_engine": prediction["source"],
-        "responder": responder,
-        "order": order,
-        "matched_order_id": order_id,
-        "available_sample_orders": sorted(ORDERS_DB.keys()),
+@app.post("/orders")
+def create_order(p: OrderRequest):
+    product = next((x for x in PRODUCTS if x["name"] == p.product), None)
+    if not product:
+        raise HTTPException(status_code=400, detail="Unknown product")
+    all_orders = list_orders()
+    next_no = max([_order_num(o) for o in all_orders] + [1000]) + 1
+    order = {
+        "order_number": f"ORD-{next_no}",
+        "customer_email": f"{p.phone}@test.local",
+        "status": "processing",
+        "tracking_number": None,
+        "courier_name": None,
+        "total_amount": product["price"] * p.quantity,
+        "items": [{"name": product["name"], "qty": p.quantity, "price": product["price"]}],
     }
+    extra = {"customer_name": p.customer_name, "phone": p.phone, "address": p.address,
+             "payment_method": "COD", "created_at": datetime.now(timezone.utc).isoformat()}
+    saved = False
+    if supabase is not None:
+        for payload in ({**order, **extra}, order):  # retry without extra columns if table lacks them
+            try:
+                supabase.table("orders").insert(payload).execute()
+                saved = True
+                break
+            except Exception:
+                continue
+    if not saved:
+        store = get_local_data()
+        store["orders"].append({**order, **extra})
+        try:
+            save_local_store(store)
+        except Exception:
+            pass
+    return order
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "confidence_threshold": CONFIDENCE_THRESHOLD}
+
+
+@app.post("/support/query", response_model=SupportResponse)
+def handle_support_query(payload: SupportRequest):
+    try:
+        intent, confidence = classify_intent(payload.query)
+        order_num = extract_order_number(payload.query, payload.order_number)
+        order_data = lookup_order(order_num)
+        # The model is weak when an order id is in the text: if the customer asks
+        # about status/location of a found order, treat it as Order Tracking.
+        if order_data and re.search(r"\b(where|status|track|tracking|kahan|kab)\b", payload.query.lower()):
+            intent, confidence = "Order Tracking", max(confidence, 0.9)
+        backend = "supabase" if supabase is not None else "local"
+
+        if confidence < CONFIDENCE_THRESHOLD and not order_data:
+            answer, docs, action = CLARIFY_MSG, [], "clarify_or_escalate"
+        else:
+            docs = retrieve_docs(payload.query, intent)
+            action = f"order_lookup:{intent}" if order_data else f"rag_policy:{intent}"
+            answer = generate_answer(payload.query, intent, confidence, order_data, docs)
+
+        save_support_log({"query": payload.query, "predicted_intent": intent,
+                          "confidence": round(confidence, 4), "routed_action": action,
+                          "retrieved_doc_ids": [d["id"] for d in docs if "id" in d], "answer": answer})
+        return SupportResponse(predicted_intent=intent, confidence=round(confidence, 4),
+                               routed_action=action, order_data=order_data,
+                               retrieved_docs=docs, answer=answer, storage_backend=backend)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.get("/", response_class=HTMLResponse)
-def home_ui() -> str:
-    sample_buttons_html = "".join(
-        f'<button type="button" class="chip" onclick="fillDemo(\'{oid}\', \'Where is my order {oid} and what is its delivery status?\')">{oid} Status</button>'
-        for oid in sorted(ORDERS_DB.keys())
-    )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Ecommerce AI Support Assistant</title>
-  <style>
-    * {{ box-sizing: border-box; font-family: Inter, system-ui, -apple-system, sans-serif; }}
-    body {{ margin: 0; background: #f4f6fb; color: #111827; padding: 28px 16px; }}
-    .container {{ max-width: 820px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 28px; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08); }}
-    h1 {{ margin: 0 0 6px; font-size: 24px; }}
-    .sub {{ margin: 0 0 18px; color: #4b5563; font-size: 14px; }}
-    .chips {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }}
-    .chip {{ border: 1px solid #d1d5db; background: #f9fafb; color: #111827; padding: 6px 12px; border-radius: 999px; font-size: 12px; cursor: pointer; }}
-    .chip:hover {{ background: #eef2ff; border-color: #6366f1; }}
-    label {{ display: block; font-weight: 600; font-size: 13px; margin: 12px 0 6px; }}
-    input, textarea {{ width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }}
-    textarea {{ min-height: 84px; resize: vertical; }}
-    button.primary {{ margin-top: 14px; width: 100%; padding: 12px; background: #111827; color: #fff; border: none; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }}
-    button.primary:hover {{ background: #1f2937; }}
-    .result-box {{ margin-top: 22px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 18px; display: none; }}
-    .meta {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }}
-    .badge {{ background: #e0e7ff; color: #3730a3; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
-    .badge.ok {{ background: #dcfce7; color: #166534; }}
-    .answer {{ white-space: pre-line; line-height: 1.6; font-size: 14px; color: #0f172a; }}
-    .order-card {{ margin-top: 14px; padding: 12px; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; font-size: 13px; }}
-  </style>
-</head>
-<body>
-  <div class="container">
-    <h1>Ecommerce AI Support Assistant</h1>
-    <p class="sub">Demo mode with built-in sample orders (<code>ORD-1001</code> to <code>ORD-1004</code>), trained intent model, and policy retrieval.</p>
+def home():
+    return HOME_HTML
 
-    <div class="chips">
-      {sample_buttons_html}
-      <button type="button" class="chip" onclick="fillDemo('', 'What is your return and refund policy?')">Return Policy</button>
-      <button type="button" class="chip" onclick="fillDemo('', 'What payment methods and shipping charges apply?')">Shipping & COD</button>
-    </div>
 
-    <label for="orderId">Sample / Order Number (optional)</label>
-    <input id="orderId" type="text" placeholder="e.g. ORD-1001" value="ORD-1001" />
-
-    <label for="query">Customer Query</label>
-    <textarea id="query" placeholder="Ask about a sample order or store policy...">Where is my order ORD-1001 and when will it be delivered?</textarea>
-
-    <button id="submitBtn" class="primary" onclick="sendQuery()">Ask Support</button>
-
-    <div id="resultBox" class="result-box">
-      <div id="metaBadges" class="meta"></div>
-      <div id="answerText" class="answer"></div>
-      <div id="orderCard" class="order-card" style="display:none;"></div>
-    </div>
-  </div>
-
-  <script>
-    function fillDemo(orderVal, queryVal) {{
-      document.getElementById("orderId").value = orderVal;
-      document.getElementById("query").value = queryVal;
-      sendQuery();
-    }}
-
-    async function sendQuery() {{
-      const btn = document.getElementById("submitBtn");
-      const orderId = document.getElementById("orderId").value.trim();
-      const query = document.getElementById("query").value.trim();
-      if (!query) return;
-
-      btn.disabled = true;
-      btn.textContent = "Processing...";
-
-      try {{
-        const res = await fetch("/support/query", {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{ order_id: orderId || null, query }})
-        }});
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Request failed");
-
-        const box = document.getElementById("resultBox");
-        box.style.display = "block";
-
-        document.getElementById("metaBadges").innerHTML = `
-          <span class="badge ok">Intent: ${{data.intent}} (${{Math.round((data.confidence || 0) * 100)}}%)</span>
-          <span class="badge">Engine: ${{data.intent_engine}}</span>
-          <span class="badge">Responder: ${{data.responder}}</span>
-        `;
-
-        document.getElementById("answerText").textContent = data.answer;
-
-        const orderCard = document.getElementById("orderCard");
-        if (data.order) {{
-          const items = Array.isArray(data.order.items) ? data.order.items.join(", ") : data.order.items;
-          orderCard.style.display = "block";
-          orderCard.innerHTML = `
-            <strong>Order Details (${{data.order.order_id}})</strong><br/>
-            Customer: ${{data.order.customer_name || "N/A"}} | Status: <strong>${{data.order.status || "N/A"}}</strong><br/>
-            Courier: ${{data.order.courier || "N/A"}} | Tracking: <code>${{data.order.tracking_number || "N/A"}}</code><br/>
-            Items: ${{items}} | Total: ${{data.order.total_amount || "N/A"}}
-          `;
-        }} else {{
-          orderCard.style.display = "none";
-        }}
-      }} catch (err) {{
-        const box = document.getElementById("resultBox");
-        box.style.display = "block";
-        document.getElementById("metaBadges").innerHTML = `<span class="badge">Notice</span>`;
-        document.getElementById("answerText").textContent = err.message;
-        document.getElementById("orderCard").style.display = "none";
-      }} finally {{
-        btn.disabled = false;
-        btn.textContent = "Ask Support";
-      }}
-    }}
-  </script>
-</body>
-</html>
+HOME_HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ecommerce AI Support</title>
+<style>
+*{box-sizing:border-box}body{font-family:Inter,Arial,sans-serif;background:#0f1020;color:#e8e8f5;margin:0;padding:24px}
+.wrap{max-width:1100px;margin:auto;display:grid;grid-template-columns:1.3fr 1fr;gap:20px}
+@media(max-width:850px){.wrap{grid-template-columns:1fr}}
+.card{background:#1a1b30;border:1px solid #2c2e4d;border-radius:14px;padding:18px}
+h2{margin:0 0 4px}h3{margin:0 0 12px}.sub{color:#9a9cc0;font-size:14px;margin-bottom:12px}
+#chat{height:380px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding:6px 2px}
+.msg{max-width:85%;padding:10px 14px;border-radius:14px;font-size:14px;line-height:1.5;white-space:pre-wrap}
+.me{align-self:flex-end;background:#7c4dff}.bot{align-self:flex-start;background:#26284a}
+.tags{font-size:11px;color:#a9abd6;margin-top:6px}
+.row{display:flex;gap:8px;margin-top:10px}input,select{width:100%;padding:10px;margin-top:8px;border-radius:8px;border:1px solid #34365c;background:#12132a;color:#fff}
+button{background:#7c4dff;color:#fff;border:0;border-radius:8px;padding:10px 16px;cursor:pointer;font-weight:bold}
+button.sec{background:#26284a}.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.chips button{background:#26284a;font-weight:normal;font-size:12px;padding:6px 10px;border-radius:20px}
+.ok{background:#12351f;border:1px solid #1f6b3a;border-radius:8px;padding:10px;margin-top:10px;font-size:14px}
+table{width:100%;font-size:13px;border-collapse:collapse;margin-top:6px}td,th{padding:6px;border-bottom:1px solid #2c2e4d;text-align:left}
+</style></head><body><div class="wrap">
+<div class="card"><h2>Ecommerce AI Support</h2><div class="sub">Ask about orders, shipping, returns, refunds, payments.</div>
+<div class="chips">
+<button onclick="ask('Where is my order ORD-1001?')">ORD-1001 Status</button>
+<button onclick="ask('What is your return policy?')">Return Policy</button>
+<button onclick="ask('How long does shipping take? Is COD available?')">Shipping &amp; COD</button>
+<button onclick="ask('How can I cancel my order?')">Cancel Order</button></div>
+<div id="chat"><div class="msg bot">Hi! How can I help you today?</div></div>
+<div class="row"><input id="q" placeholder="Type your message..." onkeydown="if(event.key==='Enter')send()"><button onclick="send()">Send</button></div></div>
+<div class="card"><h3>Place Test Order</h3><div class="sub">Creates a real order. Then ask the chat for its status.</div>
+<input id="n" placeholder="Name"><input id="p" placeholder="Phone"><input id="a" placeholder="Address">
+<select id="prod"></select><input id="qty" type="number" min="1" value="1">
+<div class="row"><button onclick="order()">Place Order (COD)</button></div><div id="res"></div>
+<h3 style="margin-top:18px">Recent Orders</h3><div id="list"></div></div></div>
+<script>
+const $=id=>document.getElementById(id);
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function md(s){return esc(s).replace(/\\*\\*(.+?)\\*\\*/g,'<b>$1</b>')}
+function add(cls,html){const d=document.createElement('div');d.className='msg '+cls;d.innerHTML=html;$('chat').appendChild(d);$('chat').scrollTop=1e9;return d}
+function ask(t){$('q').value=t;send()}
+async function send(){const t=$('q').value.trim();if(!t)return;$('q').value='';add('me',esc(t));const w=add('bot','...');
+try{const r=await fetch('/support/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:t})});
+const d=await r.json();if(!r.ok)throw new Error(d.detail);
+w.innerHTML=md(d.answer)+'<div class="tags">Intent: '+d.predicted_intent+' ('+Math.round(d.confidence*100)+'%) | '+d.routed_action+'</div>'}
+catch(e){w.textContent='Error: '+e.message}}
+async function loadProducts(){const r=await fetch('/products');(await r.json()).forEach(p=>{const o=document.createElement('option');o.value=p.name;o.textContent=p.name+' - PKR '+p.price;$('prod').appendChild(o)})}
+async function loadOrders(){const r=await fetch('/orders');const o=await r.json();
+$('list').innerHTML='<table><tr><th>No.</th><th>Status</th><th>Total</th></tr>'+o.map(x=>'<tr><td>'+x.order_number+'</td><td>'+x.status+'</td><td>'+x.total_amount+'</td></tr>').join('')+'</table>'}
+async function order(){const b={customer_name:$('n').value,phone:$('p').value,address:$('a').value,product:$('prod').value,quantity:+$('qty').value||1};
+const r=await fetch('/orders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const d=await r.json();
+if(!r.ok){$('res').innerHTML='<div class="ok" style="background:#3a1515;border-color:#7a2a2a">Please fill all fields.</div>';return}
+$('res').innerHTML='<div class="ok">Order placed: <b>'+d.order_number+'</b> (PKR '+d.total_amount+'). Now ask chat: "Status of '+d.order_number+'?"</div>';loadOrders()}
+loadProducts();loadOrders();
+</script></body></html>
 """
